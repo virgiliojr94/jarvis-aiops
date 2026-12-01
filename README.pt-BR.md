@@ -19,7 +19,14 @@
   - **Circuit Breaker autônomo** (`12/h` com downgrade após `6/h` e teto `60/dia`) sem nunca bloquear comandos manuais no `/ask`.
 - **Enriquecimento Determinístico Pré-LLM estilo Robusta (`app/enrichment.py`)**: Lê topologia viva via tags do Zabbix (`tier`, `role`, `service`, `ingress`, `depends_on`, `app_host`), descobre dinamicamente o catálogo do SigNoz (diferenciando serviços `logs+traces` de proxies `traces-only` como `traefik`), e injeta problemas ativos, árvore de dependências e erros recentes antes da iteração 1.
 - **Compactação estilo HolmesGPT + Runbooks JSON (`app/react_loop.py`, `app/runbooks/`)**: Saídas > `6.000` chars são compactadas por modelo leve preservando IPs, erros, timestamps e `trace_id`s; 6 runbooks JSON modulares carregados sob demanda.
-- **Memória Vetorial SQLite (`sqlite-vec`) + Botões `👍`/`👎` no Telegram**: Indexa diagnósticos, mantém turnos conversacionais por chat, ajusta peso no recall conforme feedback humano e evita loop de redisparo no `getUpdates` com `--strip-callbacks`.
+- **Busca Híbrida 2-Stage (`sqlite-vec` + SQLite `FTS5 BM25` + RRF `k=60`) & Ciclo de Aprendizado (`app/memory.py`, `app/knowledge_indexer.py`)**:
+  - Combina busca vetorial densa (`sqlite-vec`) com ranking léxico exato (`SQLite FTS5 BM25`) via Reciprocal Rank Fusion — capturando códigos exatos (`ORA-00001`, `st[1025]`, `UT010029`) e funcionando via FTS5 mesmo sem chave de embedding (ex.: setups 100% locais com Ollama).
+  - Respostas do `/ask` avaliadas com `👍` no Telegram são promovidas automaticamente para `knowledge_chunks` (`verified_ask`) e removidas imediatamente em caso de `👎`.
+  - Indexador semântico de documentos Markdown por seção (`##` / `###`) via `POST /admin/index-docs` com sanitização de segredos.
+- **Streaming SSE em Tempo Real, Hardening HTTP & `SRE-Eval` Offline (`app/events.py`, `app/server.py`, `app/sre_eval.py`)**:
+  - `GET /events/stream` transmitindo cada passo do loop ReAct (`PREFETCH`, `RECALL`, `THINK`, `TOOL_CALL`, `COMPLETED`).
+  - Headers HTTP defensivos (`nosniff`, `DENY`, `no-referrer`), sanitização de respostas `500` e cache TTL (`15s`) no `/readiness`.
+  - Suíte determinística sem custo de LLM (`python3 app/sre_eval.py`) medindo `Hit Rate@K`, `MRR`, `Keyword Coverage` e `Action Safety Score`.
 
 ---
 
@@ -50,8 +57,10 @@ Todos os endpoints (exceto `/health` e `/readiness`) exigem `Authorization: Bear
 
 - `POST /ask`: Investigação interativa read-only com contexto conversacional (`session_id`).
 - `POST /diagnose`: Diagnóstico automático de eventos Zabbix (`async: true` habilita fila SQLite, debounce, check `r_eventid`, agrupamento e Circuit Breaker).
-- `POST /feedback`: Registra voto `up`/`down` e atualiza `feedback_score` no SQLite.
-- `GET /admin/stats`: Estatísticas operacionais da fila, feedbacks e incidentes indexados.
+- `POST /feedback`: Registra voto `up`/`down`, ajusta `feedback_score` e promove/remove Q&As do `/ask`.
+- `GET /events/stream`: Server-Sent Events (`agent_step`) transmitindo o progresso do ReAct em tempo real.
+- `POST /admin/index-docs`: Indexa post-mortems e runbooks Markdown (`##`/`###`) no SQLite + `FTS5`.
+- `GET /admin/stats`: Estatísticas operacionais da fila, feedbacks, incidentes e base de conhecimento.
 - `POST /admin/reload-prompt`: Recarrega arquivos de prompt sem reiniciar o container.
 
 ---

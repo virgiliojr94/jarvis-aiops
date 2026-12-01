@@ -12,6 +12,7 @@ from contextlib import nullcontext
 from typing import Any, Optional, Tuple
 
 from enrichment import strip_secrets, truncate_tool_output
+from events import broadcaster
 from llm_router import get_client
 from mcp_loader import MCPToolLoader
 
@@ -179,6 +180,7 @@ async def run_react_loop(
     deadline_at: float | None = None,
     prior_turns: list[dict] | None = None,
     model_chain_override: Optional[list[str]] = None,
+    correlation_id: str = "",
 ) -> Tuple[str, dict]:
     client = get_client()
     tools = await mcp_loader.get_tools_for_class(question_class) if question_class else await mcp_loader.load_tools()
@@ -231,6 +233,12 @@ async def run_react_loop(
         with iter_ctx as iter_span:
             if iter_span is not None:
                 iter_span.set_attribute("react.iteration", iter_idx + 1)
+            broadcaster.publish(
+                "THINK",
+                f"Iteration {iter_idx + 1}/{limit}: reasoning over collected evidence",
+                correlation_id=correlation_id,
+                extra={"iteration": iter_idx + 1, "limit": limit},
+            )
 
             try:
                 call_kwargs = {"model_chain_override": model_chain_override} if model_chain_override is not None else {}
@@ -273,11 +281,23 @@ async def run_react_loop(
                 )
                 metadata["stopped_reason"] = "completed"
                 metadata["duration_ms"] = (time.time() - start) * 1000
+                broadcaster.publish(
+                    "COMPLETED",
+                    f"Investigation completed in {metadata['iterations']} iteration(s)",
+                    correlation_id=correlation_id,
+                    extra={"iterations": metadata["iterations"], "duration_ms": round(metadata["duration_ms"], 1)},
+                )
                 return final_text, metadata
 
             response_parts = []
             for fc in function_calls:
                 metadata["tool_calls"].append({"name": fc.name, "args": dict(fc.args or {})})
+                broadcaster.publish(
+                    "TOOL_CALL",
+                    f"Executing read-only tool {fc.name}",
+                    correlation_id=correlation_id,
+                    extra={"tool": fc.name},
+                )
                 try:
                     result = await asyncio.wait_for(mcp_loader.execute_tool(fc), timeout=remaining_seconds())
                     rem = remaining_seconds()

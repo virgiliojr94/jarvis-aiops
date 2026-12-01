@@ -17,9 +17,15 @@ import uuid
 from urllib.parse import urlparse
 
 import httpx
+import flask as _flask_mod
 from flask import Flask, jsonify, request
 
+_FlaskResponse = getattr(_flask_mod, "Response", None)
+_stream_with_context = getattr(_flask_mod, "stream_with_context", lambda g: g)
+
 from classifier import classify
+from events import broadcaster
+from knowledge_indexer import index_markdown_paths
 from enrichment import (
     enrich_context,
     enrich_for_event,
@@ -289,6 +295,34 @@ def _url_tcp_ok(url: str, timeout: float = 3.0) -> bool:
 
 asyncio.run_coroutine_threadsafe(_topology_refresher(), _loop)
 
+READINESS_TTL_S = float(os.getenv("JARVIS_READINESS_TTL_S", "15"))
+_readiness_cache: dict = {"expires_at": 0.0, "payload": None, "status": 200}
+_readiness_lock = threading.Lock()
+
+
+def _safe_500(cid: str = ""):
+    """SEC-004: sanitize HTTP 500 payloads so internal paths/stack traces never leak to clients."""
+    body = {"error": "internal_error", "ok": False}
+    if cid:
+        body["correlation_id"] = cid
+    return jsonify(body), 500
+
+
+def _set_security_headers(resp):
+    """SEC-001: set defensive HTTP headers across all responses."""
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    if (getattr(resp, "mimetype", "") or "").startswith("text/event-stream"):
+        resp.headers["Cache-Control"] = "no-cache"
+        resp.headers["X-Accel-Buffering"] = "no"
+    else:
+        resp.headers.setdefault("Cache-Control", "no-store")
+    return resp
+
+
+app.after_request(_set_security_headers)
+
 
 @app.route("/health", methods=["GET"])
 def health():
@@ -297,6 +331,11 @@ def health():
 
 @app.route("/readiness", methods=["GET"])
 def readiness():
+    now = time.time()
+    with _readiness_lock:
+        if _readiness_cache["payload"] is not None and now < _readiness_cache["expires_at"]:
+            return jsonify(_readiness_cache["payload"]), _readiness_cache["status"]
+
     checks = {
         "llm_chain": bool(build_default_model_chain()),
         "mcp_loader": _ro_loader is not None,
@@ -309,7 +348,72 @@ def readiness():
     if signoz_cmd and os.getenv("SIGNOZ_URL", "").strip():
         checks["signoz_mcp"] = os.path.exists(signoz_cmd)
     all_ok = all(checks.values())
-    return jsonify({"ok": all_ok, **checks}), (200 if all_ok else 503)
+    payload = {"ok": all_ok, **checks}
+    status = 200 if all_ok else 503
+    with _readiness_lock:
+        _readiness_cache["payload"] = payload
+        _readiness_cache["status"] = status
+        _readiness_cache["expires_at"] = now + READINESS_TTL_S
+    return jsonify(payload), status
+
+
+@app.route("/events/stream", methods=["GET"])
+def events_stream():
+    err = _check_auth()
+    if err:
+        return err
+    cid_filter = (request.args.get("correlation_id") or "").strip()
+    replay = (request.args.get("replay") or "").strip().lower() in ("1", "true", "yes")
+    max_ev_raw = (request.args.get("max_events") or "").strip()
+    max_events = int(max_ev_raw) if max_ev_raw.isdigit() else None
+
+    def _gen():
+        sent = 0
+        if replay:
+            for ev in broadcaster.recent(limit=20, correlation_id=cid_filter):
+                yield f"event: agent_step\ndata: {_json.dumps(ev, ensure_ascii=False, separators=(',', ':'))}\n\n"
+                sent += 1
+                if max_events is not None and sent >= max_events:
+                    return
+        rem = None if max_events is None else max(0, max_events - sent)
+        if rem == 0:
+            return
+        yield from broadcaster.stream(correlation_id=cid_filter, heartbeat_s=15.0, max_events=rem)
+
+    if _FlaskResponse is not None:
+        return _FlaskResponse(_stream_with_context(_gen()), mimetype="text/event-stream")
+    return _gen(), 200, {"Content-Type": "text/event-stream"}
+
+
+@app.route("/admin/index-docs", methods=["POST"])
+def admin_index_docs():
+    err = _check_auth()
+    if err:
+        return err
+    if not _MEM_OK:
+        return jsonify({"ok": False, "error": "memory not available"}), 503
+    data = request.get_json(silent=True) or {}
+    default_dir = os.getenv("JARVIS_DOCS_DIR", "/app/data/knowledge").strip()
+    os.makedirs(default_dir, exist_ok=True)
+    raw_paths = data.get("paths") or ([default_dir] if default_dir else [])
+    if not isinstance(raw_paths, list) or not raw_paths:
+        return jsonify({"ok": False, "error": "paths list required"}), 400
+    allowed_roots = tuple(
+        os.path.realpath(r.strip())
+        for r in os.getenv("JARVIS_ALLOWED_DOCS_DIRS", f"{default_dir},/app/docs,/tmp").split(",")
+        if r.strip()
+    )
+    safe_paths = []
+    for p in raw_paths[:10]:
+        rp = os.path.realpath(str(p))
+        if not any(rp == root or rp.startswith(root + os.sep) for root in allowed_roots):
+            return jsonify({"ok": False, "error": "path outside allowed roots"}), 403
+        safe_paths.append(rp)
+    try:
+        return jsonify(index_markdown_paths(safe_paths))
+    except Exception:
+        log.exception("admin_index_docs error")
+        return _safe_500(_get_correlation_id())
 
 
 @app.route("/admin/reload-prompt", methods=["POST"])
@@ -333,9 +437,9 @@ def admin_stats():
         return jsonify({"ok": False, "error": "memory not available"}), 503
     try:
         return jsonify({"ok": True, "stats": _mem.get_operational_stats()})
-    except Exception as exc:
+    except Exception:
         log.exception("admin_stats error")
-        return jsonify({"ok": False, "error": str(exc)}), 500
+        return _safe_500(_get_correlation_id())
 
 
 # ===== /ask (interactive READ-ONLY mode) =====
@@ -364,11 +468,14 @@ async def _handle_ask(question: str, correlation_id: str, session_id: str | None
         })
 
     async with _sem:
+        broadcaster.publish("PREFETCH", "Collecting Zabbix context & active problems", correlation_id=correlation_id)
         enrichment = await enrich_context(question, _mcp_sessions.get("zabbix"))
         has_active = enrichment["mode"] == "ACTIVE"
         question_class, thinking_budget = classify(question, has_active)
         thinking_budget = max(thinking_budget, ASK_MIN_THINKING_BUDGET)
         context_block = format_context_block(enrichment)
+        hc = enrichment.get("host_context") if isinstance(enrichment, dict) else None
+        target_h = hc.get("host") if isinstance(hc, dict) else enrichment.get("host_mentioned")
 
         prior_turns = []
         if _MEM_OK:
@@ -379,6 +486,21 @@ async def _handle_ask(question: str, correlation_id: str, session_id: str | None
                     context_block = context_block + "\n" + auto_block
             except Exception:
                 pass
+            try:
+                ask_recall = await asyncio.to_thread(_mem.recall_similar, question, target_h, 3)
+                rec_block = _mem.format_recall_block(ask_recall)
+                if rec_block:
+                    context_block = context_block + "\n" + rec_block
+            except Exception:
+                pass
+            try:
+                kb_hits = await asyncio.to_thread(_mem.recall_knowledge, question, target_h, 3)
+                kb_block = _mem.format_knowledge_block(kb_hits)
+                if kb_block:
+                    context_block = context_block + "\n" + kb_block
+            except Exception:
+                pass
+            broadcaster.publish("RECALL", "Queried hybrid RRF precedents & knowledge base", correlation_id=correlation_id)
             if session_id:
                 try:
                     prior_turns = await asyncio.to_thread(
@@ -388,8 +510,6 @@ async def _handle_ask(question: str, correlation_id: str, session_id: str | None
                     pass
 
         try:
-            hc = enrichment.get("host_context") if isinstance(enrichment, dict) else None
-            target_h = hc.get("host") if isinstance(hc, dict) else enrichment.get("host_mentioned")
             rb_matched = match_runbooks(host=target_h, trigger_name=None, enrichment=enrichment, question=question, top_k=2)
             rb_block = format_runbooks_block(rb_matched)
             if rb_block:
@@ -407,15 +527,23 @@ async def _handle_ask(question: str, correlation_id: str, session_id: str | None
             question_class=None,
             max_iterations=ASK_MAX_ITERATIONS,
             prior_turns=prior_turns,
+            correlation_id=correlation_id,
         )
 
-        if (_MEM_OK and session_id
+        if (_MEM_OK
                 and metadata.get("stopped_reason") in ("completed", "max_iterations_synthesized")
                 and response_text and response_text.strip()):
             try:
-                await asyncio.to_thread(_mem.append_conversation_turn, session_id, question, response_text)
+                await asyncio.to_thread(
+                    _mem.record_ask_interaction, correlation_id, session_id, question, response_text, target_h
+                )
             except Exception:
                 pass
+            if session_id:
+                try:
+                    await asyncio.to_thread(_mem.append_conversation_turn, session_id, question, response_text)
+                except Exception:
+                    pass
 
         log.info(
             "ask_completed cid=%s class=%s budget=%d iters=%d reason=%s",
@@ -462,9 +590,9 @@ def ask():
     except asyncio.TimeoutError:
         future.cancel()
         return jsonify({"error": "timeout", "ok": False}), 504
-    except Exception as exc:
+    except Exception:
         log.exception("ask error cid=%s", cid)
-        return jsonify({"error": str(exc), "ok": False}), 500
+        return _safe_500(cid)
     finally:
         if _otel_enabled and _gauge_queue:
             _gauge_queue.add(-1)
@@ -637,7 +765,8 @@ async def _handle_diagnose(
 
         if _MEM_OK:
             try:
-                recall_fn = lambda: _mem.recall_similar(f"{event.get('trigger_name', '')} {event.get('host', '')}", host=event.get("host"))
+                q_diag = f"{event.get('trigger_name', '')} {event.get('host', '')}"
+                recall_fn = lambda: _mem.recall_similar(q_diag, host=event.get("host"))
                 if automatic:
                     timeout = remaining()
                     if timeout is None or timeout <= 0:
@@ -648,6 +777,11 @@ async def _handle_diagnose(
                 block = _mem.format_recall_block(recall)
                 if block:
                     context_block = context_block + "\n" + block
+                kb_hits = await asyncio.to_thread(_mem.recall_knowledge, q_diag, event.get("host"), 2)
+                kb_block = _mem.format_knowledge_block(kb_hits)
+                if kb_block:
+                    context_block = context_block + "\n" + kb_block
+                broadcaster.publish("RECALL", f"Hybrid RRF precedents={len(recall)} knowledge_chunks={len(kb_hits)}", correlation_id=correlation_id)
             except Exception as exc:
                 log.warning("recall skipped cid=%s: %s", correlation_id, exc)
 
@@ -673,6 +807,7 @@ async def _handle_diagnose(
             max_iterations=iter_limit if automatic else None,
             deadline_at=deadline_at if automatic else None,
             model_chain_override=model_chain_override,
+            correlation_id=correlation_id,
         )
 
         if automatic and metadata.get("stopped_reason") == "absolute_deadline":
@@ -981,9 +1116,9 @@ def diagnose():
     except asyncio.TimeoutError:
         future.cancel()
         return jsonify({"error": "timeout", "ok": False}), 504
-    except Exception as exc:
+    except Exception:
         log.exception("diagnose error cid=%s", cid)
-        return jsonify({"error": str(exc), "ok": False}), 500
+        return _safe_500(cid)
 
 
 @app.route("/index", methods=["POST"])

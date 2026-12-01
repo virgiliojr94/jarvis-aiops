@@ -23,7 +23,14 @@ Jarvis AIOps embeds industry-proven patterns from **HolmesGPT**, **Robusta**, an
   - Autonomous **Circuit Breaker** (`12/hour` soft downgrade after `6/hour`, `60/day` hard cap) — never blocks interactive operator queries on `/ask`.
 - **Robusta-style Deterministic Pre-fetch (`app/enrichment.py`)**: Reads live Zabbix Tier 1/2 topology tags (`tier`, `role`, `service`, `ingress`, `depends_on`, `app_host`), live SigNoz service catalog (separating `logs+traces` from `traces-only` proxies such as `traefik`), active problems, trigger dependency trees, and recent errors before iteration 1.
 - **HolmesGPT-style Tool Summarization & Modular JSON Runbooks (`app/react_loop.py`, `app/runbooks/`)**: Large MCP outputs (`> 6,000` chars) are compacted by a fast model while strictly preserving IPs, errors, timestamps, and `trace_id`s; 6 modular JSON runbooks are matched dynamically by host/role/service/keywords.
-- **SQLite + `sqlite-vec` Memory & 1-Click Feedback (`👍` / `👎`)**: Indexes completed diagnoses, tracks multi-turn chat history (`conversation_turns`), boosts/suppresses vector recall based on operator clicks in Telegram, and prevents `callback_query` bash polling loops via `--strip-callbacks`.
+- **2-Stage Hybrid Search (`sqlite-vec` + SQLite `FTS5 BM25` + RRF `k=60`) & Knowledge Loop (`app/memory.py`, `app/knowledge_indexer.py`)**:
+  - Combines dense cosine similarity (`sqlite-vec`) with exact lexical BM25 ranking (`SQLite FTS5`) via Reciprocal Rank Fusion — catching exact error codes (`ORA-00001`, `UT010029`) and SNMP item keys (`st[1025]`), and automatically degrading to FTS5 BM25 when embeddings are disabled (e.g., local Ollama setups).
+  - Operator `👍` clicks on `/ask` answers automatically promote verified Q&A into `knowledge_chunks` (`category='verified_ask'`), while `👎` immediately evicts them.
+  - Section-aware Markdown indexer (`##` / `###`) ingests postmortems, wiki pages, and SOPs via `POST /admin/index-docs` with secret scrubbing.
+- **Real-Time SSE Telemetry, HTTP Hardening & Offline `SRE-Eval` (`app/events.py`, `app/server.py`, `app/sre_eval.py`)**:
+  - Live Server-Sent Events (`GET /events/stream`) broadcasting sanitized ReAct phases (`PREFETCH`, `RECALL`, `THINK`, `TOOL_CALL`, `COMPLETED`).
+  - Defensive HTTP security headers (`nosniff`, `DENY`, `no-referrer`), sanitized `500` responses, and `15s` TTL caching on `/readiness`.
+  - Zero-cost offline benchmark (`python3 app/sre_eval.py`) scoring `Hit Rate@K`, `MRR`, `Keyword Coverage`, and `Action Safety Score`.
 
 ---
 
@@ -56,6 +63,7 @@ curl -sf http://localhost:8765/health
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
+python3 app/sre_eval.py
 for f in tests/test_*.py; do python3 "$f"; done
 ```
 
@@ -71,8 +79,10 @@ All endpoints except `/health` and `/readiness` require `Authorization: Bearer <
 | `/readiness` | `GET` | Checks LLM chain, SQLite memory, and configured MCPs |
 | `/ask` | `POST` | Interactive ReAct investigation (`{"question": "...", "session_id": "chat:user"}`) |
 | `/diagnose` | `POST` | Event-driven Zabbix trigger diagnosis (`async: true` queues with Keep protections) |
-| `/feedback` | `POST` | Records operator rating (`correlation_id`, `rating`: `up`/`down`) |
-| `/admin/stats` | `GET` | Returns queue counts, feedback totals, recent runs, and indexed incidents |
+| `/feedback` | `POST` | Records operator rating (`correlation_id`, `rating`: `up`/`down`) and promotes/evicts `/ask` knowledge |
+| `/events/stream` | `GET` | Real-time Server-Sent Events (`agent_step`) for live ReAct progress (`?correlation_id=...&replay=1`) |
+| `/admin/index-docs` | `POST` | Indexes Markdown postmortems/runbooks (`##`/`###` sections) into `knowledge_chunks` + `FTS5` |
+| `/admin/stats` | `GET` | Returns queue counts, feedback totals, recent runs, and indexed incidents/knowledge chunks |
 | `/admin/reload-prompt` | `POST` | Hot-reloads prompt files from disk without restarting |
 
 ### Example `/ask` Call

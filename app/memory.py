@@ -4,13 +4,38 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import re
 import sqlite3
 import time
 import uuid
 from typing import Optional
 
 import httpx
+
+_FTS_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "what", "why", "how", "are", "was", "were",
+    "into", "this", "that", "have", "has", "had",
+    "de", "do", "da", "dos", "das", "no", "na", "nos", "nas", "em", "um", "uma",
+    "os", "as", "ao", "aos", "por", "para", "com", "sem", "que", "como", "esta",
+    "está", "foi", "ser", "qual", "quais", "sobre",
+})
+
+
+def build_fts5_query(query_text: str, max_tokens: int = 24) -> str:
+    """Extract safe alphanumeric tokens for SQLite FTS5 (preventing syntax errors on hyphens/brackets like ORA-00001 or st[1025])."""
+    raw_tokens = re.findall(r"[A-Za-z0-9_]{2,}", str(query_text or ""))
+    seen: list[str] = []
+    for tok in raw_tokens:
+        low = tok.lower()
+        if low in _FTS_STOPWORDS and len(low) <= 4:
+            continue
+        if low not in seen:
+            seen.append(low)
+        if len(seen) >= max_tokens:
+            break
+    return " OR ".join(f'"{t}"' for t in seen)
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +111,26 @@ def init_db() -> None:
                 f"USING vec0(embedding float[{EMBED_DIM}] distance=cosine)"
             )
         except Exception as exc:
-            logger.debug("vec0 table creation skipped: %s", exc)
+            logger.debug("vec0 table creation skipped (using vec_incidents_py fallback): %s", exc)
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS vec_incidents_py ("
+                "rowid INTEGER PRIMARY KEY, embedding TEXT NOT NULL)"
+            )
+
+        try:
+            db.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS incidents_fts "
+                "USING fts5(host, trigger_name, diagnosis, resolution)"
+            )
+            db.execute(
+                "INSERT INTO incidents_fts(rowid, host, trigger_name, diagnosis, resolution) "
+                "SELECT id, COALESCE(host,''), COALESCE(trigger_name,''), "
+                "COALESCE(diagnosis,''), COALESCE(resolution,'') "
+                "FROM incidents WHERE id NOT IN (SELECT rowid FROM incidents_fts)"
+            )
+        except Exception as exc:
+            logger.debug("incidents_fts creation/backfill skipped: %s", exc)
+
         _init_diagnosis_queue(db)
         db.commit()
 
@@ -197,6 +241,42 @@ def _init_diagnosis_queue(db: sqlite3.Connection) -> None:
     """)
     db.execute("CREATE INDEX IF NOT EXISTS idx_feedback_cid ON feedback(correlation_id)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_feedback_event ON feedback(event_id)")
+
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS ask_interactions (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            correlation_id TEXT NOT NULL UNIQUE,
+            session_id     TEXT,
+            question       TEXT NOT NULL,
+            answer         TEXT NOT NULL,
+            host           TEXT,
+            feedback_score INTEGER NOT NULL DEFAULT 0,
+            created_at     REAL NOT NULL
+        )
+    """)
+    db.execute("CREATE INDEX IF NOT EXISTS idx_ask_interactions_cid ON ask_interactions(correlation_id)")
+
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS knowledge_chunks (
+            id             TEXT PRIMARY KEY,
+            title          TEXT NOT NULL,
+            source         TEXT NOT NULL,
+            category       TEXT NOT NULL DEFAULT 'general',
+            section        TEXT,
+            content        TEXT NOT NULL,
+            host           TEXT,
+            feedback_score INTEGER NOT NULL DEFAULT 0,
+            updated_at     REAL NOT NULL
+        )
+    """)
+    db.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_category ON knowledge_chunks(category)")
+    try:
+        db.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts "
+            "USING fts5(chunk_id UNINDEXED, title, category, section, content)"
+        )
+    except Exception as exc:
+        logger.debug("knowledge_fts creation skipped: %s", exc)
 
 
 def init_diagnosis_queue() -> None:
@@ -510,8 +590,46 @@ def record_feedback(correlation_id: str = "", rating: str = "", comment: str = "
                 matched_id = inc_row[0]
         if matched_id:
             db.execute("UPDATE incidents SET feedback_score = feedback_score + ? WHERE id = ?", (delta, matched_id))
+
+        matched_ask_id = None
+        if correlation_id:
+            ask_row = db.execute(
+                "SELECT id, question, answer, host, feedback_score FROM ask_interactions WHERE correlation_id=? LIMIT 1",
+                (correlation_id.strip(),),
+            ).fetchone()
+            if ask_row:
+                matched_ask_id = int(ask_row["id"])
+                new_score = int(ask_row["feedback_score"] or 0) + delta
+                db.execute("UPDATE ask_interactions SET feedback_score=? WHERE id=?", (new_score, matched_ask_id))
+                chunk_id = f"ask:{correlation_id.strip()}"
+                if new_score >= 1:
+                    _upsert_knowledge_chunk_conn(
+                        db,
+                        {
+                            "id": chunk_id,
+                            "title": ask_row["question"][:140],
+                            "source": f"ask:{correlation_id.strip()}",
+                            "category": "verified_ask",
+                            "section": "Operator-verified Q&A (👍)",
+                            "content": f"Question: {ask_row['question']}\nValidated answer: {ask_row['answer']}",
+                            "host": ask_row["host"],
+                            "feedback_score": new_score,
+                        },
+                    )
+                else:
+                    db.execute("DELETE FROM knowledge_chunks WHERE id=?", (chunk_id,))
+                    try:
+                        db.execute("DELETE FROM knowledge_fts WHERE chunk_id=?", (chunk_id,))
+                    except Exception:
+                        pass
         db.commit()
-    return {"ok": True, "rating": rating_clean, "delta": delta, "matched_incident_id": matched_id}
+    return {
+        "ok": True,
+        "rating": rating_clean,
+        "delta": delta,
+        "matched_incident_id": matched_id,
+        "matched_ask_id": matched_ask_id,
+    }
 
 
 def get_operational_stats() -> dict:
@@ -522,11 +640,13 @@ def get_operational_stats() -> dict:
                 job_counts[r["state"]] = int(r["cnt"])
         except Exception:
             pass
-        inc_count = fb_up = fb_down = h_runs = d_runs = 0
+        inc_count = fb_up = fb_down = h_runs = d_runs = kb_count = verified_asks = 0
         try:
             inc_count = db.execute("SELECT COUNT(*) FROM incidents").fetchone()[0]
             fb_up = db.execute("SELECT COUNT(*) FROM feedback WHERE rating='up'").fetchone()[0]
             fb_down = db.execute("SELECT COUNT(*) FROM feedback WHERE rating='down'").fetchone()[0]
+            kb_count = db.execute("SELECT COUNT(*) FROM knowledge_chunks").fetchone()[0]
+            verified_asks = db.execute("SELECT COUNT(*) FROM ask_interactions WHERE feedback_score >= 1").fetchone()[0]
             now = time.time()
             h_runs = db.execute(
                 "SELECT COUNT(*) FROM diagnosis_jobs WHERE state IN ('running','done','sent') AND (updated_at>=? OR created_at>=?)",
@@ -541,6 +661,8 @@ def get_operational_stats() -> dict:
         return {
             "diagnosis_jobs": job_counts,
             "incidents_total": int(inc_count),
+            "knowledge_chunks_total": int(kb_count),
+            "verified_ask_total": int(verified_asks),
             "feedback": {"up": int(fb_up), "down": int(fb_down), "total": int(fb_up + fb_down)},
             "recent_runs": {"last_1h": int(h_runs), "last_24h": int(d_runs)},
         }
@@ -631,35 +753,257 @@ def _serialize(vec: list[float]) -> bytes:
         return json.dumps(vec).encode()
 
 
-def recall_similar(query_text: str, host: Optional[str] = None,
-                   k: int = RECALL_K, max_dist: float = RECALL_MAX_COSINE_DIST) -> list[dict]:
+def _upsert_knowledge_chunk_conn(db: sqlite3.Connection, chunk: dict) -> None:
+    cid = str(chunk["id"])
+    title = str(chunk.get("title") or "")
+    source = str(chunk.get("source") or "")
+    category = str(chunk.get("category") or "general")
+    section = str(chunk.get("section") or "")
+    content = str(chunk.get("content") or "")
+    host = chunk.get("host")
+    fb_score = int(chunk.get("feedback_score") or 0)
+    now = time.time()
+
+    db.execute(
+        """
+        INSERT INTO knowledge_chunks (id, title, source, category, section, content, host, feedback_score, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            title=excluded.title, source=excluded.source, category=excluded.category,
+            section=excluded.section, content=excluded.content, host=excluded.host,
+            feedback_score=excluded.feedback_score, updated_at=excluded.updated_at
+        """,
+        (cid, title, source, category, section, content, host, fb_score, now),
+    )
+    try:
+        db.execute("DELETE FROM knowledge_fts WHERE chunk_id = ?", (cid,))
+        db.execute(
+            "INSERT INTO knowledge_fts(chunk_id, title, category, section, content) VALUES (?, ?, ?, ?, ?)",
+            (cid, title, category, section, content),
+        )
+    except Exception as exc:
+        logger.debug("knowledge_fts upsert skipped: %s", exc)
+
+
+def upsert_knowledge_chunks(chunks: list[dict]) -> int:
+    if not chunks:
+        return 0
+    with _connect() as db:
+        for ch in chunks:
+            _upsert_knowledge_chunk_conn(db, ch)
+        db.commit()
+    return len(chunks)
+
+
+def record_ask_interaction(
+    correlation_id: str,
+    session_id: Optional[str],
+    question: str,
+    answer: str,
+    host: Optional[str] = None,
+) -> None:
+    cid = (correlation_id or "").strip()
+    q = (question or "").strip()
+    a = (answer or "").strip()
+    if not cid or not q or not a:
+        return
+    now = time.time()
+    with _connect() as db:
+        db.execute(
+            """
+            INSERT INTO ask_interactions (correlation_id, session_id, question, answer, host, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(correlation_id) DO UPDATE SET
+                question=excluded.question, answer=excluded.answer, host=excluded.host
+            """,
+            (cid, session_id, q[:1200], a[:3500], host, now),
+        )
+        db.execute(
+            "DELETE FROM ask_interactions WHERE feedback_score = 0 AND created_at < ?",
+            (now - 30 * 86400,),
+        )
+        db.commit()
+
+
+def recall_knowledge(
+    query_text: str,
+    host: Optional[str] = None,
+    k: int = 3,
+    categories: Optional[tuple[str, ...]] = None,
+) -> list[dict]:
+    fts_q = build_fts5_query(query_text)
+    if not fts_q:
+        return []
+    try:
+        with _connect() as db:
+            sql = (
+                "SELECT chunk_id, bm25(knowledge_fts, 0.0, 2.0, 1.0, 1.5, 1.0) AS score "
+                "FROM knowledge_fts WHERE knowledge_fts MATCH ? "
+            )
+            params: list = [fts_q]
+            if categories:
+                qmarks = ",".join("?" * len(categories))
+                sql += f"AND category IN ({qmarks}) "
+                params.extend(categories)
+            sql += "ORDER BY score ASC LIMIT ?"
+            params.append(max(k * 3, 10))
+            rows = db.execute(sql, params).fetchall()
+            out: list[dict] = []
+            for rank, r in enumerate(rows, start=1):
+                meta = db.execute(
+                    "SELECT id, title, source, category, section, content, host, feedback_score "
+                    "FROM knowledge_chunks WHERE id = ?",
+                    (r["chunk_id"],),
+                ).fetchone()
+                if not meta:
+                    continue
+                fb = int(meta["feedback_score"] or 0)
+                if fb < 0:
+                    continue
+                d = dict(meta)
+                host_bonus = 0.01 if (host and d.get("host") and str(d["host"]).lower() == host.lower()) else 0.0
+                d["rrf_score"] = round((1.0 / (60 + rank)) + (0.005 * min(fb, 5)) + host_bonus, 5)
+                out.append(d)
+            out.sort(key=lambda x: -x["rrf_score"])
+            return out[:k]
+    except Exception as exc:
+        logger.debug("recall_knowledge skipped: %s", exc)
+        return []
+
+
+def format_knowledge_block(chunks: list[dict], max_chars: int = 2400) -> str:
+    if not chunks:
+        return ""
+    lines = ["<knowledge_base source='jarvis.db (FTS5 BM25 + verified_ask)'>"]
+    used = 80
+    for ch in chunks:
+        cat = ch.get("category") or "doc"
+        src = ch.get("source") or ""
+        sec = ch.get("section") or ch.get("title") or ""
+        snippet = " ".join(str(ch.get("content") or "").split())[:650]
+        entry = f"  <doc category='{cat}' source='{src}' section='{sec}'>{snippet}</doc>"
+        if used + len(entry) > max_chars:
+            break
+        lines.append(entry)
+        used += len(entry)
+    if len(lines) == 1:
+        return ""
+    lines.append("</knowledge_base>")
+    return "\n".join(lines)
+
+
+def _has_vec0(db: sqlite3.Connection) -> bool:
+    row = db.execute("SELECT 1 FROM sqlite_master WHERE name='vec_incidents' LIMIT 1").fetchone()
+    return row is not None
+
+
+def _cosine_distance_py(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 1.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na == 0.0 or nb == 0.0:
+        return 1.0
+    return max(0.0, 1.0 - (dot / (na * nb)))
+
+
+def _search_incidents_bm25(db: sqlite3.Connection, query_text: str, limit: int = 20) -> list[tuple[int, float]]:
+    fts_q = build_fts5_query(query_text)
+    if not fts_q:
+        return []
+    try:
+        rows = db.execute(
+            "SELECT rowid AS id, bm25(incidents_fts) AS raw_bm25 "
+            "FROM incidents_fts WHERE incidents_fts MATCH ? "
+            "ORDER BY bm25(incidents_fts) ASC LIMIT ?",
+            (fts_q, limit),
+        ).fetchall()
+        scored = [(int(r["id"]), float(-r["raw_bm25"])) for r in rows if float(-r["raw_bm25"]) > 0]
+        if not scored:
+            return []
+        best = scored[0][1]
+        return [(rid, sc) for rid, sc in scored if sc >= best * 0.35]
+    except Exception as exc:
+        logger.debug("incidents_fts bm25 query skipped: %s", exc)
+        return []
+
+
+def fuse_rrf(dense_ids: list[int], sparse_ids: list[int], rrf_k: int = 60) -> dict[int, float]:
+    """Reciprocal Rank Fusion (RRF, k=60) merging dense vector KNN and sparse FTS5 BM25 rankings."""
+    scores: dict[int, float] = {}
+    for rank, doc_id in enumerate(dense_ids, start=1):
+        scores[doc_id] = scores.get(doc_id, 0.0) + (1.0 / (rrf_k + rank))
+    for rank, doc_id in enumerate(sparse_ids, start=1):
+        scores[doc_id] = scores.get(doc_id, 0.0) + (1.0 / (rrf_k + rank))
+    return scores
+
+
+def recall_similar(
+    query_text: str,
+    host: Optional[str] = None,
+    k: int = RECALL_K,
+    max_dist: float = RECALL_MAX_COSINE_DIST,
+    mode: str = "hybrid",
+    rrf_k: int = 60,
+) -> list[dict]:
+    """2-stage Hybrid Search + RRF (sqlite-vec cosine + SQLite FTS5 BM25).
+    Works seamlessly even when embeddings are disabled/unavailable (falling back to FTS5 BM25).
+    """
     try:
         with _connect() as db:
             if db.execute("SELECT COUNT(*) FROM incidents").fetchone()[0] == 0:
                 return []
-            vec = embed(query_text)
-            if not vec:
-                # Non-vector fallback when embeddings are disabled: exact/recent host incidents
-                if not host:
-                    return []
-                rows = db.execute(
-                    "SELECT event_id, host, trigger_name, diagnosis, resolution, feedback_score "
-                    "FROM incidents WHERE host=? AND feedback_score>=0 ORDER BY feedback_score DESC, id DESC LIMIT ?",
-                    (host, k),
-                ).fetchall()
-                return [{**dict(r), "cosine": 1.0} for r in rows]
 
-            rows = db.execute(
-                "SELECT v.rowid AS id, v.distance AS dist FROM vec_incidents v WHERE v.embedding MATCH ? AND k = ? ORDER BY v.distance",
-                (_serialize(vec), k * 6 if host else k * 3),
-            ).fetchall()
+            pool_limit = k * 6 if host else k * 4
+            dense_cosines: dict[int, float] = {}
+            dense_ranked_ids: list[int] = []
+            if mode in ("hybrid", "vector"):
+                try:
+                    vec = embed(query_text)
+                    if vec:
+                        if _has_vec0(db):
+                            rows = db.execute(
+                                "SELECT v.rowid AS id, v.distance AS dist FROM vec_incidents v "
+                                "WHERE v.embedding MATCH ? AND k = ? ORDER BY v.distance",
+                                (_serialize(vec), pool_limit),
+                            ).fetchall()
+                            vec_hits = [(int(r["id"]), float(r["dist"])) for r in rows]
+                        else:
+                            py_rows = db.execute("SELECT rowid AS id, embedding FROM vec_incidents_py").fetchall()
+                            scored = [(int(r["id"]), _cosine_distance_py(vec, json.loads(r["embedding"]))) for r in py_rows]
+                            scored.sort(key=lambda t: t[1])
+                            vec_hits = scored[:pool_limit]
+                        for rid, dist in vec_hits:
+                            if dist <= max_dist:
+                                dense_cosines[rid] = round(1.0 - dist, 3)
+                                dense_ranked_ids.append(rid)
+                except Exception as ve:
+                    logger.debug("dense vector search skipped/fallback to BM25: %s", ve)
+
+            sparse_scores: dict[int, float] = {}
+            sparse_ranked_ids: list[int] = []
+            if mode in ("hybrid", "bm25"):
+                for rid, bscore in _search_incidents_bm25(db, query_text, limit=pool_limit):
+                    sparse_scores[rid] = round(bscore, 4)
+                    sparse_ranked_ids.append(rid)
+
+            rrf_map = fuse_rrf(dense_ranked_ids, sparse_ranked_ids, rrf_k=rrf_k)
+            if not rrf_map:
+                if host and mode != "vector":
+                    rows = db.execute(
+                        "SELECT event_id, host, trigger_name, diagnosis, resolution, feedback_score "
+                        "FROM incidents WHERE host=? AND feedback_score>=0 ORDER BY feedback_score DESC, id DESC LIMIT ?",
+                        (host, k),
+                    ).fetchall()
+                    return [{**dict(r), "cosine": 0.0, "bm25": 0.0, "rrf_score": 0.01, "match_sources": ["host_fallback"]} for r in rows]
+                return []
+
             out = []
-            for r in rows:
-                if r["dist"] > max_dist:
-                    continue
+            for inc_id, rrf_score in rrf_map.items():
                 meta = db.execute(
                     "SELECT event_id, host, trigger_name, diagnosis, resolution, feedback_score FROM incidents WHERE id = ?",
-                    (r["id"],),
+                    (inc_id,),
                 ).fetchone()
                 if not meta:
                     continue
@@ -667,10 +1011,23 @@ def recall_similar(query_text: str, host: Optional[str] = None,
                 if score < 0 or (host and meta["host"] != host):
                     continue
                 d = dict(meta)
-                d["cosine"] = round(1.0 - r["dist"], 3)
+                sources = []
+                if inc_id in dense_cosines:
+                    sources.append("vector")
+                if inc_id in sparse_scores:
+                    sources.append("bm25")
+                d["cosine"] = dense_cosines.get(inc_id, 0.0)
+                d["bm25"] = sparse_scores.get(inc_id, 0.0)
+                d["rrf_score"] = round(rrf_score, 6)
+                d["match_sources"] = sources
                 d["feedback_score"] = score
                 out.append(d)
-            out.sort(key=lambda item: (-item.get("feedback_score", 0), -item.get("cosine", 0)))
+            out.sort(key=lambda item: (
+                -item.get("feedback_score", 0),
+                -item.get("rrf_score", 0.0),
+                -item.get("cosine", 0.0),
+                -item.get("bm25", 0.0),
+            ))
             return out[:k]
     except Exception as exc:
         logger.warning("recall_similar skipped: %s", exc)
@@ -725,7 +1082,14 @@ def prune(db: sqlite3.Connection, max_rows: int = MAX_ROWS) -> int:
     old = [r[0] for r in db.execute("SELECT id FROM incidents ORDER BY clock ASC LIMIT ?", (n - max_rows,)).fetchall()]
     qmarks = ",".join("?" * len(old))
     try:
-        db.execute(f"DELETE FROM vec_incidents WHERE rowid IN ({qmarks})", old)
+        if _has_vec0(db):
+            db.execute(f"DELETE FROM vec_incidents WHERE rowid IN ({qmarks})", old)
+        else:
+            db.execute(f"DELETE FROM vec_incidents_py WHERE rowid IN ({qmarks})", old)
+    except Exception:
+        pass
+    try:
+        db.execute(f"DELETE FROM incidents_fts WHERE rowid IN ({qmarks})", old)
     except Exception:
         pass
     db.execute(f"DELETE FROM incidents WHERE id IN ({qmarks})", old)
@@ -735,7 +1099,11 @@ def prune(db: sqlite3.Connection, max_rows: int = MAX_ROWS) -> int:
 def upsert_incident(event_id: str, host: str, host_id: str, trigger_name: str,
                     severity: str, diagnosis: dict, resolution: str) -> Optional[int]:
     text = f"{trigger_name} | {json.dumps(diagnosis, ensure_ascii=False)} | {resolution}"
-    vec = embed(text)
+    vec = None
+    try:
+        vec = embed(text)
+    except Exception as exc:
+        logger.warning("embed failed in upsert_incident (preserving FTS5 BM25): %s", exc)
     diag_json = json.dumps(diagnosis, ensure_ascii=False)
     with _connect() as db:
         existing = db.execute(
@@ -750,10 +1118,21 @@ def upsert_incident(event_id: str, host: str, host_id: str, trigger_name: str,
             )
             if vec:
                 try:
-                    db.execute("DELETE FROM vec_incidents WHERE rowid=?", (rowid,))
-                    db.execute("INSERT INTO vec_incidents(rowid, embedding) VALUES (?,?)", (rowid, _serialize(vec)))
+                    if _has_vec0(db):
+                        db.execute("DELETE FROM vec_incidents WHERE rowid=?", (rowid,))
+                        db.execute("INSERT INTO vec_incidents(rowid, embedding) VALUES (?,?)", (rowid, _serialize(vec)))
+                    else:
+                        db.execute("INSERT OR REPLACE INTO vec_incidents_py(rowid, embedding) VALUES (?,?)", (rowid, json.dumps(vec)))
                 except Exception:
                     pass
+            try:
+                db.execute("DELETE FROM incidents_fts WHERE rowid=?", (rowid,))
+                db.execute(
+                    "INSERT INTO incidents_fts(rowid, host, trigger_name, diagnosis, resolution) VALUES (?,?,?,?,?)",
+                    (rowid, host or "", trigger_name or "", diag_json, resolution or ""),
+                )
+            except Exception:
+                pass
             db.commit()
             return rowid
 
@@ -764,9 +1143,19 @@ def upsert_incident(event_id: str, host: str, host_id: str, trigger_name: str,
         rowid = cur.lastrowid
         if vec:
             try:
-                db.execute("INSERT INTO vec_incidents(rowid, embedding) VALUES (?, ?)", (rowid, _serialize(vec)))
+                if _has_vec0(db):
+                    db.execute("INSERT INTO vec_incidents(rowid, embedding) VALUES (?, ?)", (rowid, _serialize(vec)))
+                else:
+                    db.execute("INSERT OR REPLACE INTO vec_incidents_py(rowid, embedding) VALUES (?, ?)", (rowid, json.dumps(vec)))
             except Exception:
                 pass
+        try:
+            db.execute(
+                "INSERT INTO incidents_fts(rowid, host, trigger_name, diagnosis, resolution) VALUES (?,?,?,?,?)",
+                (rowid, host or "", trigger_name or "", diag_json, resolution or ""),
+            )
+        except Exception:
+            pass
         prune(db)
         db.commit()
         return rowid

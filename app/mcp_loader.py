@@ -56,6 +56,11 @@ DENIED_SIGNOZ_WRITE_TOOLS: frozenset[str] = frozenset({
     "signoz__signoz_update_dashboard",
 })
 
+ALLOWED_SIGNOZ_RO_OVERRIDES: frozenset[str] = frozenset({
+    "signoz__signoz_execute_builder_query",
+    "signoz__execute_builder_query",
+})
+
 _WRITE_VERB_RE = re.compile(
     r"(?:^|_)(?:create|update|delete|patch|put|post|add|remove|set|import|"
     r"provision|execute|clear|push|acknowledge|manage|massadd|massremove|"
@@ -86,7 +91,11 @@ def is_readonly_tool(full_name: str) -> bool:
     if mcp_name == "zabbix":
         return full_name in ALLOWED_ZABBIX_RO_TOOLS
     if mcp_name == "signoz":
-        return full_name not in DENIED_SIGNOZ_WRITE_TOOLS and not _WRITE_VERB_RE.search(tool_name)
+        if full_name in DENIED_SIGNOZ_WRITE_TOOLS:
+            return False
+        if full_name in ALLOWED_SIGNOZ_RO_OVERRIDES:
+            return True
+        return not _WRITE_VERB_RE.search(tool_name)
     return not _WRITE_VERB_RE.search(tool_name)
 
 
